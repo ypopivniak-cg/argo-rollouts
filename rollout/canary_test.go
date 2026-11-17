@@ -2,12 +2,17 @@ package rollout
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/runtime"
+	core "k8s.io/client-go/testing"
+
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -1765,6 +1770,321 @@ func TestCanaryRolloutScaleWhilePaused(t *testing.T) {
 	patch := f.getPatchedRolloutWithoutConditions(patchIndex)
 	expectedPatch := calculatePatch(r2, OnlyObservedGenerationPatch)
 	assert.JSONEq(t, expectedPatch, patch)
+}
+
+// newUserPausedRolloutMidUpdate returns a canary rollout in the middle of an update (5 stable
+// pods, 0 canary pods at a 20% step) that the user paused with spec.paused and then scaled
+// from 5 to 10 replicas, together with the stable ReplicaSet.
+func newUserPausedRolloutMidUpdate(f *fixture) (*v1alpha1.Rollout, *appsv1.ReplicaSet) {
+	steps := []v1alpha1.CanaryStep{{SetWeight: ptr.To[int32](20)}}
+	r1 := newCanaryRollout("foo", 5, nil, steps, ptr.To[int32](0), intstr.FromInt(1), intstr.FromInt(0))
+	r2 := bumpVersion(r1)
+	rs1 := newReplicaSetWithStatus(r1, 5, 5)
+	rs2 := newReplicaSetWithStatus(r2, 0, 0)
+	f.kubeobjects = append(f.kubeobjects, rs1, rs2)
+	f.replicaSetLister = append(f.replicaSetLister, rs1, rs2)
+
+	r2 = updateCanaryRolloutStatus(r2, rs1.Labels[v1alpha1.DefaultRolloutUniqueLabelKey], 5, 0, 5, true)
+	r2.Spec.Paused = true
+	r2.Spec.Replicas = ptr.To[int32](10)
+	progressingCondition, _ := newProgressingCondition(conditions.RolloutPausedReason, rs2, "")
+	conditions.SetRolloutCondition(&r2.Status, progressingCondition)
+	pausedCondition, _ := newPausedCondition(true)
+	conditions.SetRolloutCondition(&r2.Status, pausedCondition)
+	f.rolloutLister = append(f.rolloutLister, r2)
+	f.objects = append(f.objects, r2)
+	return r2, rs1
+}
+
+// newUserPausedRolloutFullyPromoted returns a fully promoted canary rollout (5 replicas) that the
+// user paused with spec.paused and then scaled from 5 to 8 replicas, together with its ReplicaSet.
+func newUserPausedRolloutFullyPromoted(f *fixture) (*v1alpha1.Rollout, *appsv1.ReplicaSet) {
+	steps := []v1alpha1.CanaryStep{{SetWeight: ptr.To[int32](20)}}
+	r1 := newCanaryRollout("foo", 5, nil, steps, ptr.To[int32](1), intstr.FromInt(1), intstr.FromInt(0))
+	rs1 := newReplicaSetWithStatus(r1, 5, 5)
+	f.kubeobjects = append(f.kubeobjects, rs1)
+	f.replicaSetLister = append(f.replicaSetLister, rs1)
+
+	r1.Spec.Paused = true
+	r1 = updateCanaryRolloutStatus(r1, rs1.Labels[v1alpha1.DefaultRolloutUniqueLabelKey], 5, 5, 5, false)
+	r1.Spec.Replicas = ptr.To[int32](8)
+	pausedCondition, _ := newPausedCondition(true)
+	conditions.SetRolloutCondition(&r1.Status, pausedCondition)
+	f.rolloutLister = append(f.rolloutLister, r1)
+	f.objects = append(f.objects, r1)
+	return r1, rs1
+}
+
+// manualPausePatch returns the status patch expected after reconciling a user-paused rollout:
+// the "manually paused" message when it was not set before.
+// (Backport to v1.10.2: unlike master, v1.10 has no status.duration.manualPauseStartedAt.)
+func manualPausePatch(r *v1alpha1.Rollout, withMessage bool) string {
+	patch := `{"status": {}}`
+	if withMessage {
+		patch = `{"status": {"message": "manually paused"}}`
+	}
+	return calculatePatch(r, patch)
+}
+
+// TestCanaryRolloutScaleWhileUserPaused verifies that a scaling event in the middle of an update
+// is honored while the rollout is paused by the user (spec.paused), keeping the canary step ratio.
+func TestCanaryRolloutScaleWhileUserPaused(t *testing.T) {
+	f := newFixture(t)
+	defer f.Close()
+	r, rs := newUserPausedRolloutMidUpdate(f)
+
+	updatedIndex := f.expectUpdateReplicaSetAction(rs)
+	patchIndex := f.expectPatchRolloutAction(r)
+	f.run(getKey(r, t))
+
+	assert.Equal(t, int32(8), *f.getUpdatedReplicaSet(updatedIndex).Spec.Replicas)
+	assert.JSONEq(t, manualPausePatch(r, true), f.getPatchedRolloutWithoutConditions(patchIndex))
+}
+
+// TestCanaryRolloutScaleFullyPromotedWhileUserPaused verifies that a fully promoted rollout that
+// is paused by the user (spec.paused) still scales its ReplicaSet when spec.replicas changes,
+// e.g. when an HPA scales it.
+func TestCanaryRolloutScaleFullyPromotedWhileUserPaused(t *testing.T) {
+	f := newFixture(t)
+	defer f.Close()
+	r, rs := newUserPausedRolloutFullyPromoted(f)
+
+	updatedIndex := f.expectUpdateReplicaSetAction(rs)
+	patchIndex := f.expectPatchRolloutAction(r)
+	f.run(getKey(r, t))
+
+	assert.Equal(t, int32(8), *f.getUpdatedReplicaSet(updatedIndex).Spec.Replicas)
+	assert.JSONEq(t, manualPausePatch(r, false), f.getPatchedRolloutWithoutConditions(patchIndex))
+}
+
+// TestCanaryRolloutScaleWhileUserPausedReturnsScalingError verifies that a failure to scale
+// during a scaling event on a user-paused rollout is surfaced so the rollout is requeued.
+func TestCanaryRolloutScaleWhileUserPausedReturnsScalingError(t *testing.T) {
+	f := newFixture(t)
+	defer f.Close()
+	r, rs := newUserPausedRolloutFullyPromoted(f)
+
+	c, i, k8sI := f.newController(noResyncPeriodFunc)
+	f.kubeclient.PrependReactor("update", "replicasets", func(action core.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("replicaset update failed")
+	})
+	f.expectUpdateReplicaSetAction(rs)
+	f.runController(getKey(r, t), true, true, c, i, k8sI)
+}
+
+// newInconclusivePausedRolloutMidUpdate returns a canary rollout in the middle of an update that
+// is paused by an inconclusive analysis (not by the user), with promoteFull or abort requested,
+// together with its stable and canary ReplicaSets. The ReplicaSets' desired-replicas annotations
+// are set from desiredReplicas, while spec.replicas is set to specReplicas: a difference between
+// the two is a scaling event, e.g. KEDA/HPA rescaling the rollout during the pause.
+func newInconclusivePausedRolloutMidUpdate(f *fixture, desiredReplicas, specReplicas, stableReplicas, canaryReplicas int, promoteFull, abort bool) (*v1alpha1.Rollout, *appsv1.ReplicaSet, *appsv1.ReplicaSet) {
+	steps := []v1alpha1.CanaryStep{{SetWeight: ptr.To[int32](20)}, {Pause: &v1alpha1.RolloutPause{}}}
+	r1 := newCanaryRollout("foo", desiredReplicas, nil, steps, ptr.To[int32](1), intstr.FromInt(1), intstr.FromInt(0))
+	r2 := bumpVersion(r1)
+	stableRS := newReplicaSetWithStatus(r1, stableReplicas, stableReplicas)
+	canaryRS := newReplicaSetWithStatus(r2, canaryReplicas, canaryReplicas)
+	f.kubeobjects = append(f.kubeobjects, stableRS, canaryRS)
+	f.replicaSetLister = append(f.replicaSetLister, stableRS, canaryRS)
+
+	r2 = updateCanaryRolloutStatus(r2, stableRS.Labels[v1alpha1.DefaultRolloutUniqueLabelKey], int32(stableReplicas+canaryReplicas), int32(canaryReplicas), int32(stableReplicas+canaryReplicas), false)
+	r2.Status.PauseConditions = []v1alpha1.PauseCondition{{Reason: v1alpha1.PauseReasonInconclusiveAnalysis, StartTime: timeutil.MetaNow()}}
+	r2.Status.ControllerPause = true
+	r2.Status.PromoteFull = promoteFull
+	r2.Status.Abort = abort
+	progressingCondition, _ := newProgressingCondition(conditions.RolloutPausedReason, r2, "")
+	conditions.SetRolloutCondition(&r2.Status, progressingCondition)
+	pausedCondition, _ := newPausedCondition(true)
+	conditions.SetRolloutCondition(&r2.Status, pausedCondition)
+	r2.Spec.Replicas = ptr.To[int32](int32(specReplicas))
+	f.rolloutLister = append(f.rolloutLister, r2)
+	f.objects = append(f.objects, r2)
+	return r2, stableRS, canaryRS
+}
+
+// patchedRolloutStatus returns the status of the rollout patch at index as a generic map, so that
+// fields explicitly cleared by the patch (set to null) can be told apart from absent fields.
+func patchedRolloutStatus(t *testing.T, f *fixture, index int) map[string]any {
+	t.Helper()
+	patch := map[string]any{}
+	assert.NoError(t, json.Unmarshal([]byte(f.getPatchedRollout(index)), &patch))
+	status, _ := patch["status"].(map[string]any)
+	return status
+}
+
+// TestCanaryRolloutPromoteFullAfterScaleWhileInconclusivePaused reproduces a rollout paused by an
+// inconclusive analysis whose spec.replicas is changed by an autoscaler (5 -> 10) before it is
+// promoted with promoteFull. Previously, every reconciliation was a scaling event that
+// syncReplicasOnly skipped because of the inconclusive pause, so the desired-replicas annotations
+// never caught up and promoteFull was never processed.
+func TestCanaryRolloutPromoteFullAfterScaleWhileInconclusivePaused(t *testing.T) {
+	t.Run("scaling event is honored while paused", func(t *testing.T) {
+		f := newFixture(t)
+		defer f.Close()
+		r, stableRS, canaryRS := newInconclusivePausedRolloutMidUpdate(f, 5, 10, 4, 1, true, false)
+
+		stableIndex := f.expectUpdateReplicaSetAction(stableRS)
+		canaryIndex := f.expectUpdateReplicaSetAction(canaryRS)
+		patchIndex := f.expectPatchRolloutAction(r)
+		f.run(getKey(r, t))
+
+		updatedStable := f.getUpdatedReplicaSet(stableIndex)
+		updatedCanary := f.getUpdatedReplicaSet(canaryIndex)
+		assert.Equal(t, "10", updatedStable.Annotations[annotations.DesiredReplicasAnnotation])
+		assert.Equal(t, "10", updatedCanary.Annotations[annotations.DesiredReplicasAnnotation])
+		assert.Equal(t, int32(4), *updatedStable.Spec.Replicas)
+		assert.Equal(t, int32(7), *updatedCanary.Spec.Replicas, "canary scales towards full promotion (maxSurge 1)")
+		status := patchedRolloutStatus(t, f, patchIndex)
+		assert.Equal(t, string(v1alpha1.RolloutPhasePaused), status["phase"], "promotion happens in a following reconciliation")
+		assert.NotContains(t, status, "pauseConditions")
+	})
+
+	t.Run("promoteFull clears the inconclusive pause once replicas are in sync", func(t *testing.T) {
+		f := newFixture(t)
+		defer f.Close()
+		// State after the scaling event was honored: desired-replicas annotations match spec.replicas.
+		r, _, _ := newInconclusivePausedRolloutMidUpdate(f, 10, 10, 4, 7, true, false)
+
+		patchIndex := f.expectPatchRolloutAction(r)
+		f.run(getKey(r, t))
+
+		status := patchedRolloutStatus(t, f, patchIndex)
+		assert.Contains(t, status, "pauseConditions")
+		assert.Nil(t, status["pauseConditions"], "inconclusive pause is cleared by promoteFull")
+		assert.Contains(t, status, "controllerPause")
+		assert.Nil(t, status["controllerPause"])
+	})
+}
+
+// TestCanaryRolloutAbortAfterScaleWhileInconclusivePaused is the abort counterpart of
+// TestCanaryRolloutPromoteFullAfterScaleWhileInconclusivePaused.
+func TestCanaryRolloutAbortAfterScaleWhileInconclusivePaused(t *testing.T) {
+	t.Run("scaling event is honored while paused", func(t *testing.T) {
+		f := newFixture(t)
+		defer f.Close()
+		r, stableRS, _ := newInconclusivePausedRolloutMidUpdate(f, 5, 10, 4, 1, false, true)
+
+		stableIndex := f.expectUpdateReplicaSetAction(stableRS)
+		patchIndex := f.expectPatchRolloutAction(r)
+		f.run(getKey(r, t))
+
+		updatedStable := f.getUpdatedReplicaSet(stableIndex)
+		assert.Equal(t, "10", updatedStable.Annotations[annotations.DesiredReplicasAnnotation])
+		assert.Equal(t, int32(10), *updatedStable.Spec.Replicas, "abort scales the stable ReplicaSet back up")
+		status := patchedRolloutStatus(t, f, patchIndex)
+		assert.Equal(t, string(v1alpha1.RolloutPhaseDegraded), status["phase"])
+	})
+
+	t.Run("abort clears the inconclusive pause once replicas are in sync", func(t *testing.T) {
+		f := newFixture(t)
+		defer f.Close()
+		r, _, _ := newInconclusivePausedRolloutMidUpdate(f, 10, 10, 10, 1, false, true)
+
+		patchIndex := f.expectPatchRolloutAction(r)
+		f.run(getKey(r, t))
+
+		status := patchedRolloutStatus(t, f, patchIndex)
+		assert.Contains(t, status, "pauseConditions")
+		assert.Nil(t, status["pauseConditions"], "inconclusive pause is cleared by the abort")
+		assert.Equal(t, string(v1alpha1.RolloutPhaseDegraded), status["phase"])
+	})
+}
+
+// newInconclusivePausedRolloutAtFullWeight returns a traffic-routed canary rollout with
+// dynamicStableScale that is paused (by an inconclusive analysis) at a 100% canary weight step,
+// so that the stable ReplicaSet has been scaled down to zero, with promoteFull requested. The
+// ReplicaSets' desired-replicas annotations are set from desiredReplicas, while spec.replicas is
+// set to specReplicas (e.g. after an autoscaler scaled the rollout down during the pause).
+func newInconclusivePausedRolloutAtFullWeight(t *testing.T, f *fixture, desiredReplicas, specReplicas, canaryReplicas int) (*v1alpha1.Rollout, *appsv1.ReplicaSet, *appsv1.ReplicaSet) {
+	steps := []v1alpha1.CanaryStep{{SetWeight: ptr.To[int32](100)}, {Pause: &v1alpha1.RolloutPause{}}}
+	r1 := newCanaryRollout("foo", desiredReplicas, nil, steps, ptr.To[int32](1), intstr.FromInt(1), intstr.FromInt(0))
+	r1.Spec.Strategy.Canary.DynamicStableScale = true
+	r1.Spec.Strategy.Canary.TrafficRouting = &v1alpha1.RolloutTrafficRouting{SMI: &v1alpha1.SMITrafficRouting{}}
+	r1.Spec.Strategy.Canary.CanaryService = "canary"
+	r1.Spec.Strategy.Canary.StableService = "stable"
+	r2 := bumpVersion(r1)
+
+	stableRS := newReplicaSetWithStatus(r1, 0, 0)
+	canaryRS := newReplicaSetWithStatus(r2, canaryReplicas, canaryReplicas)
+	stableHash := stableRS.Labels[v1alpha1.DefaultRolloutUniqueLabelKey]
+	canaryHash := canaryRS.Labels[v1alpha1.DefaultRolloutUniqueLabelKey]
+	canarySvc := newService("canary", 80, map[string]string{v1alpha1.DefaultRolloutUniqueLabelKey: canaryHash}, r2)
+	stableSvc := newService("stable", 80, map[string]string{v1alpha1.DefaultRolloutUniqueLabelKey: stableHash}, r2)
+	f.kubeobjects = append(f.kubeobjects, stableRS, canaryRS, canarySvc, stableSvc)
+	f.replicaSetLister = append(f.replicaSetLister, stableRS, canaryRS)
+	f.serviceLister = append(f.serviceLister, canarySvc, stableSvc)
+
+	r2 = updateCanaryRolloutStatus(r2, stableHash, int32(canaryReplicas), int32(canaryReplicas), int32(canaryReplicas), false)
+	r2.Status.Canary.Weights = &v1alpha1.TrafficWeights{
+		Canary: v1alpha1.WeightDestination{Weight: 100, ServiceName: "canary", PodTemplateHash: canaryHash},
+		Stable: v1alpha1.WeightDestination{Weight: 0, ServiceName: "stable", PodTemplateHash: stableHash},
+	}
+	r2.Status.PauseConditions = []v1alpha1.PauseCondition{{Reason: v1alpha1.PauseReasonInconclusiveAnalysis, StartTime: timeutil.MetaNow()}}
+	r2.Status.ControllerPause = true
+	r2.Status.PromoteFull = true
+	progressingCondition, _ := newProgressingCondition(conditions.RolloutPausedReason, r2, "")
+	conditions.SetRolloutCondition(&r2.Status, progressingCondition)
+	pausedCondition, _ := newPausedCondition(true)
+	conditions.SetRolloutCondition(&r2.Status, pausedCondition)
+	r2.Spec.Replicas = ptr.To[int32](int32(specReplicas))
+	f.rolloutLister = append(f.rolloutLister, r2)
+	f.objects = append(f.objects, r2)
+
+	f.fakeTrafficRouting = newUnmockedFakeTrafficRoutingReconciler()
+	f.fakeTrafficRouting.On("UpdateHash", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	f.fakeTrafficRouting.On("SetWeight", mock.Anything, mock.Anything).Return(func(desiredWeight int32, additionalDestinations ...v1alpha1.WeightDestination) error {
+		assert.Equal(t, int32(100), desiredWeight, "traffic must stay on the canary")
+		return nil
+	})
+	f.fakeTrafficRouting.On("SetHeaderRoute", mock.Anything, mock.Anything).Return(nil)
+	f.fakeTrafficRouting.On("RemoveManagedRoutes", mock.Anything, mock.Anything).Return(nil)
+	f.fakeTrafficRouting.On("VerifyWeight", mock.Anything).Return(ptr.To[bool](true), nil)
+	return r2, stableRS, canaryRS
+}
+
+// TestCanaryRolloutPromoteFullAfterScaleDownWhileInconclusivePausedAtFullWeight covers a
+// blue-green-style canary (dynamicStableScale with a 100% weight step, so the stable ReplicaSet is
+// at zero) that is paused by an inconclusive analysis and scaled down by an autoscaler (4 -> 3)
+// before being promoted with promoteFull. The stable ReplicaSet has no replicas, so only the
+// canary's desired-replicas annotation keeps the rollout in syncReplicasOnly; it must still be
+// brought in sync so that the promotion is processed.
+func TestCanaryRolloutPromoteFullAfterScaleDownWhileInconclusivePausedAtFullWeight(t *testing.T) {
+	t.Run("scaling event is honored while paused", func(t *testing.T) {
+		f := newFixture(t)
+		defer f.Close()
+		r, stableRS, canaryRS := newInconclusivePausedRolloutAtFullWeight(t, f, 4, 3, 4)
+
+		stableIndex := f.expectUpdateReplicaSetAction(stableRS)
+		canaryIndex := f.expectUpdateReplicaSetAction(canaryRS)
+		patchIndex := f.expectPatchRolloutAction(r)
+		f.run(getKey(r, t))
+
+		updatedStable := f.getUpdatedReplicaSet(stableIndex)
+		updatedCanary := f.getUpdatedReplicaSet(canaryIndex)
+		assert.Equal(t, "3", updatedStable.Annotations[annotations.DesiredReplicasAnnotation])
+		assert.Equal(t, int32(0), *updatedStable.Spec.Replicas, "stable stays at zero at a 100% canary weight")
+		assert.Equal(t, "3", updatedCanary.Annotations[annotations.DesiredReplicasAnnotation])
+		assert.Equal(t, int32(3), *updatedCanary.Spec.Replicas, "canary follows the autoscaler")
+		status := patchedRolloutStatus(t, f, patchIndex)
+		assert.Equal(t, string(v1alpha1.RolloutPhasePaused), status["phase"], "promotion happens in a following reconciliation")
+		assert.NotContains(t, status, "pauseConditions")
+	})
+
+	t.Run("promoteFull completes once replicas are in sync", func(t *testing.T) {
+		f := newFixture(t)
+		defer f.Close()
+		r, _, canaryRS := newInconclusivePausedRolloutAtFullWeight(t, f, 3, 3, 3)
+
+		patchIndex := f.expectPatchRolloutAction(r)
+		f.run(getKey(r, t))
+
+		status := patchedRolloutStatus(t, f, patchIndex)
+		assert.Contains(t, status, "pauseConditions")
+		assert.Nil(t, status["pauseConditions"], "inconclusive pause is cleared by promoteFull")
+		assert.Contains(t, status, "promoteFull")
+		assert.Nil(t, status["promoteFull"], "promoteFull is consumed")
+		assert.Equal(t, canaryRS.Labels[v1alpha1.DefaultRolloutUniqueLabelKey], status["stableRS"], "canary becomes stable")
+		assert.Equal(t, string(v1alpha1.RolloutPhaseHealthy), status["phase"])
+	})
 }
 
 func TestResumeRolloutAfterPauseDuration(t *testing.T) {
